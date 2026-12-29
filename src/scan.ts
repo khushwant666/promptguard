@@ -3,22 +3,37 @@
  *
  * Reads a hook payload as JSON on stdin (Cursor `beforeSubmitPrompt` or Claude
  * Code `UserPromptSubmit`), extracts the prompt text, runs the shared detection
- * core, and either allows the prompt (exit 0) or blocks it.
+ * core plus split-secret rejoining, and either allows the prompt (exit 0) or
+ * blocks it.
  *
  * Blocking conventions (verified against Cursor + Claude hook docs):
- *   - Cursor: print `{ "continue": false, "user_message": ... }` to stdout, exit 0.
+ *   - Cursor: print `{ "continue": false, "user_message": ... }` to stdout.
  *   - Claude: print the reason to stderr, exit 2.
  *   - Exit code 2 also blocks in both tools, so we use it as a belt-and-braces
  *     fallback when emitting a block decision.
+ *
+ * Failure mode:
+ *   - Default: fail open. If scanning errors, the prompt goes through so the
+ *     user is never stuck (non-2 exit).
+ *   - `--strict`: fail closed on both platforms. Cursor also gets
+ *     `failClosed: true` in hooks.json at install time. Claude Code has no
+ *     failClosed setting — a hook that errors with a non-2 exit does not
+ *     block — so PromptGuard implements fail-closed itself: the installed
+ *     hook command carries `--strict`, and on any internal error or a
+ *     malformed hook payload this process emits a block decision (exit 2,
+ *     reason on stderr for Claude, `continue: false` JSON for Cursor).
  */
 
-import { detectSecrets, Finding, maskSecret } from "@khushwant.r/secret-detect";
+import { detectSecrets, maskSecret, type Finding } from "@khushwant.r/secret-detect";
+import { isKnownExample } from "./known-examples";
+import { findSplitSecrets } from "./split";
 
 type Target = "cursor" | "claude" | "generic";
 
 interface ParsedArgs {
   target: Target;
   aggressive: boolean;
+  strict: boolean;
   text?: string;
 }
 
@@ -29,6 +44,7 @@ function parseArgs(args: string[]): ParsedArgs {
       ? "cursor"
       : "generic";
   const aggressive = args.includes("--aggressive");
+  const strict = args.includes("--strict");
 
   let text: string | undefined;
   const textIdx = args.indexOf("--text");
@@ -36,11 +52,11 @@ function parseArgs(args: string[]): ParsedArgs {
     text = args[textIdx + 1];
   }
 
-  return { target, aggressive, text };
+  return { target, aggressive, strict, text };
 }
 
 function readStdin(): Promise<string> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     if (process.stdin.isTTY) {
       resolve(""); // no piped input (e.g. run manually in a terminal)
       return;
@@ -51,15 +67,21 @@ function readStdin(): Promise<string> {
       data += chunk;
     });
     process.stdin.on("end", () => resolve(data));
-    process.stdin.on("error", () => resolve(data));
+    process.stdin.on("error", reject);
   });
 }
 
+interface ExtractedPrompt {
+  text: string;
+  /** True when stdin looked like a JSON hook payload but did not parse. */
+  malformedPayload: boolean;
+}
+
 /** Pull the prompt text out of a hook payload, tolerating shape differences. */
-function extractPrompt(raw: string): string {
+function extractPrompt(raw: string): ExtractedPrompt {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    return "";
+    return { text: "", malformedPayload: false };
   }
   try {
     const data = JSON.parse(trimmed) as Record<string, unknown>;
@@ -73,15 +95,37 @@ function extractPrompt(raw: string): string {
     ];
     for (const candidate of candidates) {
       if (typeof candidate === "string" && candidate.length > 0) {
-        return candidate;
+        return { text: candidate, malformedPayload: false };
       }
     }
     // Unknown JSON shape: scan the whole payload so we still catch secrets.
-    return trimmed;
+    return { text: trimmed, malformedPayload: false };
   } catch {
-    // Not JSON (e.g. --text or a raw paste): scan as-is.
-    return trimmed;
+    // Not JSON (e.g. --text or a raw paste): scan as-is. A payload that
+    // starts like JSON but does not parse means the hook contract broke;
+    // strict mode treats that as an error and blocks.
+    return { text: trimmed, malformedPayload: trimmed.startsWith("{") };
   }
+}
+
+/**
+ * Scan one prompt: core detection (provider formats, value/entropy scan and
+ * bare tokens pasted into prose), minus published docs examples, plus
+ * split-secret rejoining for known provider formats.
+ */
+export function scanPrompt(promptText: string, aggressive: boolean): Finding[] {
+  const coreFindings = detectSecrets(promptText, {
+    aggressiveNames: aggressive,
+    valueScan: true,
+    bareTokenScan: true,
+  }).filter((finding) => !isKnownExample(finding.value));
+
+  const splitFindings = findSplitSecrets(promptText).filter(
+    (split) =>
+      !coreFindings.some((core) => split.start < core.end && split.end > core.start)
+  );
+
+  return [...coreFindings, ...splitFindings].sort((a, b) => a.start - b.start);
 }
 
 function buildMessage(findings: Finding[]): string {
@@ -103,8 +147,7 @@ function emitAllow(target: Target): void {
   // Claude / generic: silence + exit 0 means "allow".
 }
 
-function emitBlock(target: Target, findings: Finding[]): void {
-  const message = buildMessage(findings);
+function emitBlock(target: Target, message: string): void {
   if (target === "cursor") {
     process.stdout.write(
       JSON.stringify({ continue: false, user_message: message }) + "\n"
@@ -115,27 +158,49 @@ function emitBlock(target: Target, findings: Finding[]): void {
   }
 }
 
+const STRICT_ERROR_MESSAGE = [
+  "PromptGuard blocked this prompt — strict mode is on and the prompt",
+  "could not be scanned safely, so it was not sent. Re-send the prompt;",
+  "if this keeps happening, run `promptguard scan` manually to debug,",
+  "or reinstall without --strict to fail open instead.",
+].join("\n");
+
 export async function runScan(args: string[]): Promise<void> {
-  const { target, aggressive, text } = parseArgs(args);
+  const { target, aggressive, strict, text } = parseArgs(args);
 
-  const promptText = text !== undefined ? text : extractPrompt(await readStdin());
+  try {
+    const extracted: ExtractedPrompt =
+      text !== undefined
+        ? { text, malformedPayload: false }
+        : extractPrompt(await readStdin());
 
-  if (promptText.length === 0) {
+    if (extracted.text.length === 0) {
+      emitAllow(target);
+      process.exit(0);
+    }
+
+    const findings = scanPrompt(extracted.text, aggressive);
+
+    if (findings.length > 0) {
+      emitBlock(target, buildMessage(findings));
+      // Exit 2 blocks in both Cursor and Claude (Cursor also honors the
+      // JSON above).
+      process.exit(2);
+    }
+
+    if (strict && extracted.malformedPayload) {
+      emitBlock(target, STRICT_ERROR_MESSAGE);
+      process.exit(2);
+    }
+
     emitAllow(target);
     process.exit(0);
+  } catch (err) {
+    if (strict) {
+      // Fail closed: never let an unscanned prompt through in strict mode.
+      emitBlock(target, STRICT_ERROR_MESSAGE);
+      process.exit(2);
+    }
+    throw err; // CLI top level reports it and exits 1 (fail open).
   }
-
-  const findings = detectSecrets(promptText, {
-    aggressiveNames: aggressive,
-    valueScan: true,
-  });
-
-  if (findings.length === 0) {
-    emitAllow(target);
-    process.exit(0);
-  }
-
-  emitBlock(target, findings);
-  // Exit 2 blocks in both Cursor and Claude (Cursor also honors the JSON above).
-  process.exit(2);
 }
