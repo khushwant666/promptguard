@@ -1,6 +1,6 @@
 {
   "name": "@khushwant.r/promptguard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Secret firewall for AI prompts. Scans prompts for API keys and secrets and blocks them before they're sent to Cursor or Claude Code, via a local prompt hook.",
   "author": {
     "name": "Khushwant R."
@@ -34,22 +34,32 @@
   "files": [
     "out",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "engines": {
     "node": ">=18"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "prepublishOnly": "npm run build",
-    "test": "npm run build && node test/run-tests.js"
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.js\" \"*.md\" \".prettierrc.json\" \"tsconfig.json\" \"eslint.config.js\" \".github/**/*.yml\"",
+    "lint": "eslint . && prettier --check \"src/**/*.ts\" \"test/**/*.js\" \"*.md\" \".prettierrc.json\" \"tsconfig.json\" \"eslint.config.js\" \".github/**/*.yml\"",
+    "prepublishOnly": "npm run build && npm test",
+    "test": "npm run build && node test/run-tests.js",
+    "typecheck": "tsc -p ./ --noEmit",
+    "watch": "tsc -watch -p ./"
   },
   "dependencies": {
-    "@khushwant.r/secret-detect": "^0.1.0"
+    "@khushwant.r/secret-detect": "^0.2.0"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
-    "typescript": "^5.3.3"
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
+    "typescript": "^5.3.3",
+    "typescript-eslint": "^8.79.0"
   }
 }

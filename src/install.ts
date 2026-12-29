@@ -2,8 +2,17 @@
  * `promptguard install` / `uninstall`.
  *
  * Wires the scan command into the supported prompt-interception hooks:
- *   - Cursor: `beforeSubmitPrompt` in hooks.json (matcher "UserPromptSubmit").
+ *   - Cursor: `beforeSubmitPrompt` in hooks.json.
  *   - Claude Code: `UserPromptSubmit` in settings.json.
+ *
+ * Strict mode (`--strict`, fail closed):
+ *   - Cursor supports `failClosed: true` per hook entry, and the hook
+ *     command also carries `--strict` so PromptGuard itself blocks on a
+ *     scan error.
+ *   - Claude Code has no failClosed setting: a hook exiting non-zero
+ *     (other than 2) does not block the prompt. So for Claude the
+ *     `--strict` flag in the hook command is the mechanism — PromptGuard
+ *     catches its own errors and exits 2 with the reason on stderr.
  *
  * Configs are merged, not overwritten — existing user hooks are preserved and
  * PromptGuard's entries are identified by a stable marker so uninstall is clean.
@@ -17,6 +26,7 @@ import * as path from "path";
 const MARKER = "promptguard";
 
 type Scope = "user" | "project";
+type JsonRecord = Record<string, unknown>;
 
 interface InstallArgs {
   cursor: boolean;
@@ -49,18 +59,35 @@ function cliEntryPath(): string {
 }
 
 /** The shell command a hook should run. `node <abs cli.js> scan ...`. */
-function hookCommand(flag: "--cursor" | "--claude", aggressive: boolean): string {
+function hookCommand(
+  flag: "--cursor" | "--claude",
+  aggressive: boolean,
+  strict: boolean
+): string {
   const parts = [`node "${cliEntryPath()}" scan ${flag}`];
   if (aggressive) {
     parts.push("--aggressive");
   }
+  if (strict) {
+    parts.push("--strict");
+  }
   return parts.join(" ");
 }
 
-function readJson(file: string): any {
+function asRecord(value: unknown): JsonRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : {};
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function readJson(file: string): JsonRecord {
   try {
     const text = fs.readFileSync(file, "utf8").trim();
-    return text.length ? JSON.parse(text) : {};
+    return text.length ? asRecord(JSON.parse(text)) : {};
   } catch {
     return {};
   }
@@ -73,6 +100,10 @@ function writeJson(file: string, data: unknown): void {
 
 function isOurCommand(cmd: unknown): boolean {
   return typeof cmd === "string" && cmd.includes(MARKER);
+}
+
+function entryCommand(entry: unknown): unknown {
+  return asRecord(entry).command;
 }
 
 // --- Cursor -----------------------------------------------------------------
@@ -89,20 +120,19 @@ function installCursor(args: InstallArgs): string {
   if (typeof config.version !== "number") {
     config.version = 1;
   }
-  config.hooks = config.hooks ?? {};
-  const list: any[] = Array.isArray(config.hooks.beforeSubmitPrompt)
-    ? config.hooks.beforeSubmitPrompt
-    : [];
+  const hooks = asRecord(config.hooks);
+  const list = asArray(hooks.beforeSubmitPrompt);
 
-  const cleaned = list.filter((entry) => !isOurCommand(entry?.command));
-  const entry: Record<string, unknown> = {
-    command: hookCommand("--cursor", args.aggressive),
+  const cleaned = list.filter((entry) => !isOurCommand(entryCommand(entry)));
+  const entry: JsonRecord = {
+    command: hookCommand("--cursor", args.aggressive, args.strict),
   };
   if (args.strict) {
     entry.failClosed = true;
   }
   cleaned.push(entry);
-  config.hooks.beforeSubmitPrompt = cleaned;
+  hooks.beforeSubmitPrompt = cleaned;
+  config.hooks = hooks;
 
   writeJson(file, config);
   return file;
@@ -116,37 +146,41 @@ function claudeConfigPath(scope: Scope): string {
     : path.join(os.homedir(), ".claude", "settings.json");
 }
 
-function installClaude(args: InstallArgs): string {
-  const file = claudeConfigPath(args.scope);
-  const config = readJson(file);
-  config.hooks = config.hooks ?? {};
-
-  const groups: any[] = Array.isArray(config.hooks.UserPromptSubmit)
-    ? config.hooks.UserPromptSubmit
-    : [];
-
-  // Drop any prior PromptGuard entries (whole group if it only held ours).
-  const cleaned = groups
+/** Remove PromptGuard hook entries from Claude hook groups. */
+function stripOurClaudeHooks(groups: unknown[]): unknown[] {
+  return groups
     .map((group) => {
-      if (!group || !Array.isArray(group.hooks)) {
+      const record = asRecord(group);
+      if (!Array.isArray(record.hooks)) {
         return group;
       }
       return {
-        ...group,
-        hooks: group.hooks.filter((h: any) => !isOurCommand(h?.command)),
+        ...record,
+        hooks: record.hooks.filter((hook) => !isOurCommand(entryCommand(hook))),
       };
     })
-    .filter((group) => !group || !Array.isArray(group.hooks) || group.hooks.length > 0);
+    .filter((group) => {
+      const hooks = asRecord(group).hooks;
+      return !Array.isArray(hooks) || hooks.length > 0;
+    });
+}
 
+function installClaude(args: InstallArgs): string {
+  const file = claudeConfigPath(args.scope);
+  const config = readJson(file);
+  const hooks = asRecord(config.hooks);
+
+  const cleaned = stripOurClaudeHooks(asArray(hooks.UserPromptSubmit));
   cleaned.push({
     hooks: [
       {
         type: "command",
-        command: hookCommand("--claude", args.aggressive),
+        command: hookCommand("--claude", args.aggressive, args.strict),
       },
     ],
   });
-  config.hooks.UserPromptSubmit = cleaned;
+  hooks.UserPromptSubmit = cleaned;
+  config.hooks = hooks;
 
   writeJson(file, config);
   return file;
@@ -174,10 +208,17 @@ export function runInstall(rawArgs: string[]): void {
     `Mode:   ${args.strict ? "strict (fail closed)" : "fail open"}${
       args.aggressive ? " + aggressive name matching" : ""
     }`,
+    ...(args.strict
+      ? [
+          "        Strict blocks the prompt if scanning errors — on Cursor",
+          "        via failClosed + --strict, on Claude Code via --strict",
+          "        (Claude Code has no failClosed setting of its own).",
+        ]
+      : []),
     "",
     "Restart Cursor (or reload Claude Code) so the new hook is picked up.",
-    "Test it by sending a prompt containing a fake key, e.g.:",
-    "  AKIAIOSFODNN7EXAMPLE",
+    "Test it by sending a prompt containing a fake key in a real provider",
+    "format, e.g. AKIA followed by 16 uppercase letters/digits.",
     "",
   ].join("\n");
   process.stdout.write(out);
@@ -190,13 +231,17 @@ export function runUninstall(rawArgs: string[]): void {
   if (args.cursor) {
     const file = cursorConfigPath(args.scope);
     const config = readJson(file);
-    if (config?.hooks?.beforeSubmitPrompt) {
-      config.hooks.beforeSubmitPrompt = config.hooks.beforeSubmitPrompt.filter(
-        (entry: any) => !isOurCommand(entry?.command)
+    const hooks = asRecord(config.hooks);
+    if (Array.isArray(hooks.beforeSubmitPrompt)) {
+      const cleaned = hooks.beforeSubmitPrompt.filter(
+        (entry) => !isOurCommand(entryCommand(entry))
       );
-      if (config.hooks.beforeSubmitPrompt.length === 0) {
-        delete config.hooks.beforeSubmitPrompt;
+      if (cleaned.length === 0) {
+        delete hooks.beforeSubmitPrompt;
+      } else {
+        hooks.beforeSubmitPrompt = cleaned;
       }
+      config.hooks = hooks;
       writeJson(file, config);
       touched.push(file);
     }
@@ -205,20 +250,15 @@ export function runUninstall(rawArgs: string[]): void {
   if (args.claude) {
     const file = claudeConfigPath(args.scope);
     const config = readJson(file);
-    if (config?.hooks?.UserPromptSubmit) {
-      config.hooks.UserPromptSubmit = config.hooks.UserPromptSubmit
-        .map((group: any) =>
-          group && Array.isArray(group.hooks)
-            ? { ...group, hooks: group.hooks.filter((h: any) => !isOurCommand(h?.command)) }
-            : group
-        )
-        .filter(
-          (group: any) =>
-            !group || !Array.isArray(group.hooks) || group.hooks.length > 0
-        );
-      if (config.hooks.UserPromptSubmit.length === 0) {
-        delete config.hooks.UserPromptSubmit;
+    const hooks = asRecord(config.hooks);
+    if (Array.isArray(hooks.UserPromptSubmit)) {
+      const cleaned = stripOurClaudeHooks(hooks.UserPromptSubmit);
+      if (cleaned.length === 0) {
+        delete hooks.UserPromptSubmit;
+      } else {
+        hooks.UserPromptSubmit = cleaned;
       }
+      config.hooks = hooks;
       writeJson(file, config);
       touched.push(file);
     }
@@ -226,7 +266,9 @@ export function runUninstall(rawArgs: string[]): void {
 
   const out =
     touched.length > 0
-      ? ["PromptGuard removed from:", "", ...touched.map((f) => `  ✓ ${f}`), ""].join("\n")
+      ? ["PromptGuard removed from:", "", ...touched.map((f) => `  ✓ ${f}`), ""].join(
+          "\n"
+        )
       : "Nothing to remove — PromptGuard was not installed in the selected scope.\n";
   process.stdout.write(out);
 }
